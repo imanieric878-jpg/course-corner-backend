@@ -206,6 +206,40 @@ const handlePaymentInit = async (req, res) => {
             });
         }
 
+        // FAIL-SAFE: Save pending payment record in Supabase BEFORE charging the user's phone.
+        // If Supabase is paused or unreachable, abort immediately so no student is ever charged without a DB record.
+        if (!supabase) {
+            return res.status(503).json({
+                success: false,
+                message: 'Payment database is temporarily unavailable. Please try again shortly. You have not been charged.'
+            });
+        }
+
+        const initialMetadata = {
+            ...(gradesHash ? { grades_hash: gradesHash } : {})
+        };
+
+        const { error: preInsertError } = await supabase.from('payments').insert({
+            reference,
+            session_id: sessionId,
+            phone_number: formattedPhone,
+            email: studentEmail,
+            amount: Number(amount),
+            currency: 'KES',
+            category: category || 'Course Calculator',
+            status: 'pending',
+            channel: 'mobile_money',
+            metadata: initialMetadata
+        });
+
+        if (preInsertError) {
+            console.error('Supabase Pre-Insert Error (aborting charge):', preInsertError.message);
+            return res.status(503).json({
+                success: false,
+                message: 'Payment database is temporarily unavailable. Please try again shortly. You have not been charged.'
+            });
+        }
+
         let paystackResponseData = null;
         let authorizationUrl = null;
 
@@ -242,55 +276,56 @@ const handlePaymentInit = async (req, res) => {
         } catch (chargeErr) {
             console.warn('Direct charge failed, falling back to transaction initialize:', chargeErr.response?.data?.message || chargeErr.message);
 
-            // Fallback: Initialize standard transaction (provides Paystack checkout link/popup)
-            const initResponse = await axios.post(
-                'https://api.paystack.co/transaction/initialize',
-                {
-                    email: studentEmail,
-                    amount: amountInCents,
-                    currency: 'KES',
-                    reference,
-                    channels: ['mobile_money', 'card'],
-                    callback_url: `${(process.env.FRONTEND_URL || 'https://course-corner-psi.vercel.app').replace(/\/$/, '')}/?payment=completed&ref=${reference}`,
-                    metadata: {
-                        sessionId,
-                        category: category || 'Course Calculator',
-                        phoneNumber: formattedPhone
+            try {
+                // Fallback: Initialize standard transaction (provides Paystack checkout link/popup)
+                const initResponse = await axios.post(
+                    'https://api.paystack.co/transaction/initialize',
+                    {
+                        email: studentEmail,
+                        amount: amountInCents,
+                        currency: 'KES',
+                        reference,
+                        channels: ['mobile_money', 'card'],
+                        callback_url: `${(process.env.FRONTEND_URL || 'https://course-corner-psi.vercel.app').replace(/\/$/, '')}/?payment=completed&ref=${reference}`,
+                        metadata: {
+                            sessionId,
+                            category: category || 'Course Calculator',
+                            phoneNumber: formattedPhone
+                        }
+                    },
+                    {
+                        headers: {
+                            Authorization: `Bearer ${paystackSecretKey}`,
+                            'Content-Type': 'application/json'
+                        }
                     }
-                },
-                {
-                    headers: {
-                        Authorization: `Bearer ${paystackSecretKey}`,
-                        'Content-Type': 'application/json'
-                    }
-                }
-            );
+                );
 
-            paystackResponseData = initResponse.data?.data;
-            authorizationUrl = paystackResponseData?.authorization_url;
+                paystackResponseData = initResponse.data?.data;
+                authorizationUrl = paystackResponseData?.authorization_url;
+            } catch (initErr) {
+                await supabase
+                    .from('payments')
+                    .update({ status: 'failed', updated_at: new Date().toISOString() })
+                    .eq('reference', reference);
+                throw initErr;
+            }
         }
 
-        // Save pending payment record in Supabase
-        if (supabase) {
-            const { error: dbError } = await supabase.from('payments').insert({
-                reference,
-                session_id: sessionId,
-                phone_number: formattedPhone,
-                email: studentEmail,
-                amount: Number(amount),
-                currency: 'KES',
-                category: category || 'Course Calculator',
-                status: 'pending',
-                channel: 'mobile_money',
+        // Attach Paystack response metadata while preserving grades_hash
+        const { error: metaUpdateError } = await supabase
+            .from('payments')
+            .update({
                 metadata: {
-                    paystackData: paystackResponseData,
-                    ...(gradesHash ? { grades_hash: gradesHash } : {})
-                }
-            });
+                    ...initialMetadata,
+                    paystackData: paystackResponseData
+                },
+                updated_at: new Date().toISOString()
+            })
+            .eq('reference', reference);
 
-            if (dbError) {
-                console.error('Supabase Insert Error:', dbError.message);
-            }
+        if (metaUpdateError) {
+            console.warn('Supabase metadata update warning:', metaUpdateError.message);
         }
 
         return res.json({
@@ -693,19 +728,42 @@ app.get('/', (req, res) => {
     res.send(`Course Corner Backend API is running (${VERSION}).`);
 });
 
-app.get('/api/ping', (req, res) => {
+app.get('/api/ping', async (req, res) => {
     const keyLoaded = !!(process.env.PAYSTACK_SECRET_KEY);
     const keyPrefix = process.env.PAYSTACK_SECRET_KEY ? process.env.PAYSTACK_SECRET_KEY.substring(0, 12) + '...' : 'NOT SET';
     const isDemo = !process.env.PAYSTACK_SECRET_KEY ||
         process.env.PAYSTACK_SECRET_KEY === 'demo' ||
         process.env.PAYSTACK_SECRET_KEY.includes('your_key_here') ||
         process.env.PAYSTACK_SECRET_KEY.includes('paste_your');
+
+    const supabaseConfigured = !!(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
+    let supabaseReachable = false;
+    let supabaseError = null;
+
+    if (supabase) {
+        try {
+            const { error } = await supabase.from('payments').select('id').limit(1);
+            if (error) {
+                supabaseError = error.message;
+            } else {
+                supabaseReachable = true;
+            }
+        } catch (err) {
+            supabaseError = err.message;
+        }
+    }
+
     res.json({
         ok: true,
         version: VERSION,
         timestamp: Date.now(),
+        reViewWindowDays: RE_VIEW_WINDOW_DAYS,
         paystack: { keyLoaded, keyPrefix, isDemo },
-        supabase: { configured: !!(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) }
+        supabase: {
+            configured: supabaseConfigured,
+            reachable: supabaseReachable,
+            ...(supabaseError ? { error: supabaseError } : {})
+        }
     });
 });
 
