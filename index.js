@@ -43,6 +43,103 @@ if (!paystackSecretKey) {
     console.warn('⚠️ Warning: PAYSTACK_SECRET_KEY not set.');
 }
 
+// --- Option A: Package Tier Ranking & Security Helpers ---
+const PACKAGE_RANK = {
+    'calculate-cluster-points': 1,
+    'courses-only': 2,
+    'point-and-courses': 3,
+    'bronze': 4,
+    'silver': 5,
+    'gold': 6
+};
+
+const SAFE_CODE_REGEX = /^[A-Z0-9_-]{6,64}$/;
+const RE_VIEW_WINDOW_DAYS = Math.max(1, Number(process.env.RE_VIEW_WINDOW_DAYS) || 7);
+const RE_VIEW_WINDOW_MS = RE_VIEW_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+
+function computeGradesHash(grades) {
+    if (!grades || typeof grades !== 'object' || Array.isArray(grades)) return null;
+    const entries = Object.entries(grades)
+        .map(([k, v]) => [String(k).trim().toLowerCase(), String(v ?? '').trim().toUpperCase()])
+        .filter(([k, v]) => k.length > 0 && v.length > 0)
+        .sort((a, b) => a[0].localeCompare(b[0]));
+    // Require at least 7 subjects so partial/empty payloads can never collide
+    if (entries.length < 7) return null;
+    const canonical = entries.map(([k, v]) => `${k}=${v}`).join('|');
+    return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+function getReViewExpiryMs(metadata) {
+    if (!metadata) return null;
+    if (metadata.re_view_expires_at) {
+        const ts = Date.parse(metadata.re_view_expires_at);
+        if (!Number.isNaN(ts)) return ts;
+    }
+    if (metadata.claimed_at) {
+        const claimedTs = Date.parse(metadata.claimed_at);
+        if (!Number.isNaN(claimedTs)) return claimedTs + RE_VIEW_WINDOW_MS;
+    }
+    return null;
+}
+
+function isCategoryAllowed(paidCategory, requestedCategory) {
+    if (!requestedCategory) return true;
+    const paidKey = String(paidCategory || '').trim().toLowerCase();
+    const reqKey = String(requestedCategory || '').trim().toLowerCase();
+    if (!paidKey) return false;
+    if (paidKey === reqKey) return true;
+    const paidRank = PACKAGE_RANK[paidKey];
+    const reqRank = PACKAGE_RANK[reqKey];
+    if (paidRank === undefined || reqRank === undefined) return false;
+    return paidRank >= reqRank;
+}
+
+function safeEqualHex(a, b) {
+    if (!a || !b || typeof a !== 'string' || typeof b !== 'string') return false;
+    if (a.length !== b.length) return false;
+    try {
+        return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+    } catch {
+        return false;
+    }
+}
+
+// Atomic single-use claim in Supabase (prevents concurrent race conditions across serverless instances)
+async function atomicClaimPayment(payment, reason, claimedBySession = null, gradesHash = null) {
+    const nowMs = Date.now();
+    const resolvedGradesHash = gradesHash || payment.metadata?.grades_hash || null;
+    const updatedMetadata = {
+        ...(payment.metadata || {}),
+        claimed: true,
+        claimed_by: reason,
+        claimed_session: claimedBySession || payment.session_id || null,
+        claimed_at: new Date(nowMs).toISOString(),
+        re_view_expires_at: new Date(nowMs + RE_VIEW_WINDOW_MS).toISOString(),
+        ...(resolvedGradesHash ? { grades_hash: resolvedGradesHash } : {})
+    };
+
+    const { data: claimedRows, error: claimError } = await supabase
+        .from('payments')
+        .update({
+            metadata: updatedMetadata,
+            updated_at: new Date().toISOString()
+        })
+        .eq('id', payment.id)
+        .eq('status', 'completed')
+        .or('metadata->>claimed.is.null,metadata->>claimed.eq.false')
+        .select('*');
+
+    if (claimError) {
+        return { claimed: false, error: claimError, payment: null };
+    }
+
+    if (!claimedRows || claimedRows.length === 0) {
+        return { claimed: false, alreadyClaimed: true, error: null, payment: null };
+    }
+
+    return { claimed: true, alreadyClaimed: false, error: null, payment: claimedRows[0] };
+}
+
 // Helper: Format Kenyan Phone Numbers
 function formatKenyanPhone(phone) {
     if (!phone) return '';
@@ -62,7 +159,7 @@ function formatKenyanPhone(phone) {
 // Handles both /api/mpesa/stkpush (frontend compatibility) and /api/payment/initialize
 const handlePaymentInit = async (req, res) => {
     try {
-        const { phoneNumber, amount, category, email } = req.body;
+        const { phoneNumber, amount, category, email, grades } = req.body;
 
         if (!phoneNumber || !amount) {
             return res.status(400).json({ success: false, message: 'Phone number and amount are required.' });
@@ -72,6 +169,7 @@ const handlePaymentInit = async (req, res) => {
         const numericPhone = formattedPhone.replace('+', '');
         const studentEmail = email || `${numericPhone}@student.course-corner.com`;
         const amountInCents = Math.round(Number(amount) * 100); // Paystack uses KES subunit (cents)
+        const gradesHash = computeGradesHash(grades);
 
         // Unique reference
         const reference = `CC_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`.toUpperCase();
@@ -185,7 +283,8 @@ const handlePaymentInit = async (req, res) => {
                 status: 'pending',
                 channel: 'mobile_money',
                 metadata: {
-                    paystackData: paystackResponseData
+                    paystackData: paystackResponseData,
+                    ...(gradesHash ? { grades_hash: gradesHash } : {})
                 }
             });
 
@@ -220,29 +319,37 @@ app.post('/api/payment/initialize', handlePaymentInit);
 // Handles both /api/paystack/webhook and /api/mpesa/callback
 const handlePaystackWebhook = async (req, res) => {
     try {
-        // Validate Paystack HMAC SHA-512 signature
+        // Require Paystack HMAC SHA-512 signature (reject unsigned or forged requests)
         const signature = req.headers['x-paystack-signature'];
         const webhookSecret = process.env.PAYSTACK_WEBHOOK_SECRET || paystackSecretKey;
 
-        if (signature && (webhookSecret || paystackSecretKey)) {
-            const checkSecret = (sec) => {
-                if (!sec) return null;
-                const hmac = crypto.createHmac('sha512', sec);
-                if (req.rawBody) {
-                    hmac.update(req.rawBody);
-                } else {
-                    hmac.update(JSON.stringify(req.body));
-                }
-                return hmac.digest('hex');
-            };
+        if (!webhookSecret && !paystackSecretKey) {
+            console.error('❌ Webhook secret not configured. Rejecting webhook request.');
+            return res.status(500).send('Webhook secret not configured');
+        }
 
-            const hashPrimary = checkSecret(webhookSecret);
-            const hashFallback = checkSecret(paystackSecretKey);
+        if (!signature || typeof signature !== 'string') {
+            console.warn('⚠️ Missing x-paystack-signature header. Request rejected.');
+            return res.status(401).send('Missing signature');
+        }
 
-            if (hashPrimary !== signature && hashFallback !== signature) {
-                console.warn('⚠️ Webhook signature mismatch. Request rejected.');
-                return res.status(401).send('Invalid signature');
+        const checkSecret = (sec) => {
+            if (!sec) return null;
+            const hmac = crypto.createHmac('sha512', sec);
+            if (req.rawBody) {
+                hmac.update(req.rawBody);
+            } else {
+                hmac.update(JSON.stringify(req.body));
             }
+            return hmac.digest('hex');
+        };
+
+        const hashPrimary = checkSecret(webhookSecret);
+        const hashFallback = checkSecret(paystackSecretKey);
+
+        if (!safeEqualHex(hashPrimary, signature) && !safeEqualHex(hashFallback, signature)) {
+            console.warn('⚠️ Webhook signature mismatch. Request rejected.');
+            return res.status(401).send('Invalid signature');
         }
 
         const event = req.body;
@@ -261,7 +368,12 @@ const handlePaystackWebhook = async (req, res) => {
         if (event.event === 'charge.success') {
             const data = event.data;
             const reference = data.reference;
-            const mpesaReceipt = data.metadata?.mpesa_receipt || data.id?.toString() || reference;
+            const mpesaReceipt =
+                data.metadata?.mpesa_receipt ||
+                data.receipt_number ||
+                data.authorization?.receipt_number ||
+                data.id?.toString() ||
+                reference;
 
             if (supabase) {
                 const { error: updateError } = await supabase
@@ -326,7 +438,7 @@ const handleStatusCheck = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Payment record not found.' });
         }
 
-        const payment = data[0];
+        let payment = data[0];
 
         // If still pending, directly verify with Paystack in case webhook was delayed
         if (payment.status === 'pending' && paystackSecretKey && payment.reference) {
@@ -337,22 +449,69 @@ const handleStatusCheck = async (req, res) => {
                 );
 
                 if (verifyRes.data?.data?.status === 'success') {
+                    const vData = verifyRes.data.data;
+                    const receipt =
+                        vData.metadata?.mpesa_receipt ||
+                        vData.receipt_number ||
+                        vData.authorization?.receipt_number ||
+                        vData.reference;
+
                     // Update database
-                    await supabase
+                    const { data: updatedRows } = await supabase
                         .from('payments')
                         .update({
                             status: 'completed',
-                            channel: verifyRes.data.data.channel || 'mobile_money',
-                            mpesa_receipt: verifyRes.data.data.reference,
+                            channel: vData.channel || 'mobile_money',
+                            mpesa_receipt: receipt,
+                            paystack_id: vData.id || payment.paystack_id,
                             updated_at: new Date().toISOString()
                         })
-                        .eq('reference', payment.reference);
+                        .eq('reference', payment.reference)
+                        .select('*');
 
-                    payment.status = 'completed';
-                    payment.mpesa_receipt = verifyRes.data.data.reference;
+                    if (updatedRows && updatedRows[0]) {
+                        payment = updatedRows[0];
+                    } else {
+                        payment.status = 'completed';
+                        payment.mpesa_receipt = receipt;
+                    }
                 }
             } catch (vErr) {
                 // Ignore verify failure and return current status
+            }
+        }
+
+        // OPTION A: Lock the payment on first completed auto-unlock so Student B cannot reuse the code manually
+        if (payment.status === 'completed') {
+            if (payment.metadata?.claimed) {
+                // Allow only the original paying/claiming session to re-read status (network retry tolerance)
+                const ownerSession = payment.metadata.claimed_session || payment.session_id;
+                const isOwnerSession = Boolean(sessionId && ownerSession && sessionId === ownerSession);
+                if (!isOwnerSession) {
+                    return res.status(403).json({
+                        success: false,
+                        alreadyUsed: true,
+                        message: 'This payment has already been used to unlock results. Each calculation requires its own payment.',
+                        data: { status: 'claimed' }
+                    });
+                }
+            } else {
+                const claimRes = await atomicClaimPayment(payment, 'auto_unlock', sessionId || payment.session_id);
+                if (claimRes.claimed && claimRes.payment) {
+                    payment = claimRes.payment;
+                } else if (claimRes.alreadyClaimed) {
+                    const isOwnerSession = Boolean(sessionId && sessionId === payment.session_id);
+                    if (!isOwnerSession) {
+                        return res.status(403).json({
+                            success: false,
+                            alreadyUsed: true,
+                            message: 'This payment has already been used to unlock results. Each calculation requires its own payment.',
+                            data: { status: 'claimed' }
+                        });
+                    }
+                } else if (claimRes.error) {
+                    console.error('Failed to claim payment during status check:', claimRes.error.message);
+                }
             }
         }
 
@@ -361,9 +520,11 @@ const handleStatusCheck = async (req, res) => {
             data: {
                 status: payment.status,
                 reference: payment.reference,
+                sessionId: payment.session_id,
                 amount: payment.amount,
                 category: payment.category,
-                mpesaCode: payment.mpesa_receipt || payment.reference
+                mpesaCode: payment.mpesa_receipt || payment.reference,
+                claimed: Boolean(payment.metadata?.claimed)
             }
         });
 
@@ -380,11 +541,11 @@ app.get('/api/payment/status', handleStatusCheck);
 app.post('/api/payment/has-access', async (req, res) => {
     try {
         const { sessionId, reference } = req.body;
-        if (!sessionId && !reference) return res.json({ hasAccess: false });
+        if (!sessionId && !reference) return res.json({ success: true, hasAccess: false });
 
         if (!supabase) return res.status(500).json({ success: false, message: 'Database not initialized.' });
 
-        let query = supabase.from('payments').select('id, status').eq('status', 'completed').limit(1);
+        let query = supabase.from('payments').select('id, status, metadata').eq('status', 'completed').limit(1);
         if (reference) {
             query = query.eq('reference', reference);
         } else {
@@ -394,20 +555,36 @@ app.post('/api/payment/has-access', async (req, res) => {
         const { data } = await query;
         const hasAccess = data && data.length > 0;
 
-        return res.json({ success: true, hasAccess });
+        return res.json({
+            success: true,
+            hasAccess,
+            claimed: hasAccess ? Boolean(data[0].metadata?.claimed) : false
+        });
     } catch (e) {
         return res.status(500).json({ success: false, message: e.message });
     }
 });
 
-// 5. Verify M-Pesa Code Manually (Option A: 1 Payment = 1 Student Report, Single-Use)
+// 5. Verify M-Pesa Code Manually (Option A: Grade-Locked Re-View with 7-Day Expiry)
 app.post('/api/mpesa/verify-mpesa-code', async (req, res) => {
     try {
-        const { mpesaCode } = req.body;
-        if (!mpesaCode) return res.status(400).json({ success: false, message: 'M-Pesa code is required.' });
+        const { mpesaCode, category, sessionId, grades } = req.body || {};
+        if (!mpesaCode || typeof mpesaCode !== 'string') {
+            return res.status(400).json({ success: false, message: 'M-Pesa code is required.' });
+        }
         if (!supabase) return res.status(500).json({ success: false, message: 'Database not initialized.' });
 
         const trimmed = mpesaCode.trim().toUpperCase();
+
+        // Sanitize input to prevent PostgREST .or() filter injection
+        if (!SAFE_CODE_REGEX.test(trimmed)) {
+            return res.status(400).json({
+                success: false,
+                invalidFormat: true,
+                message: 'Invalid M-Pesa code format. Please enter only letters and numbers (e.g. SLG49817XZ).'
+            });
+        }
+
         const { data, error } = await supabase
             .from('payments')
             .select('*')
@@ -416,32 +593,96 @@ app.post('/api/mpesa/verify-mpesa-code', async (req, res) => {
             .limit(1);
 
         if (error || !data || data.length === 0) {
-            return res.status(404).json({ success: false, message: 'Transaction code not found or payment not yet confirmed by Safaricom/Paystack.' });
+            return res.status(404).json({
+                success: false,
+                message: 'Transaction code not found or payment not yet confirmed by Safaricom/Paystack.'
+            });
         }
 
         const payment = data[0];
+        const reqGradesHash = computeGradesHash(grades);
 
-        // OPTION A: One-time use protection (prevents code sharing between different students)
+        // Enforce package tier (prevents using a cheaper package code to unlock a higher package)
+        if (category && !isCategoryAllowed(payment.category, category)) {
+            return res.status(403).json({
+                success: false,
+                tierMismatch: true,
+                message: `This payment is for the "${payment.category}" package (KES ${payment.amount}) and cannot unlock the "${category}" package.`
+            });
+        }
+
+        // Already claimed: allow re-view ONLY for exact same grades within the 7-day window
         if (payment.metadata?.claimed) {
+            const storedHash = payment.metadata.grades_hash || null;
+            if (storedHash && reqGradesHash && safeEqualHex(storedHash, reqGradesHash)) {
+                const expiryMs = getReViewExpiryMs(payment.metadata);
+                if (expiryMs && Date.now() <= expiryMs) {
+                    return res.json({
+                        success: true,
+                        hasAccess: true,
+                        reView: true,
+                        expiresAt: new Date(expiryMs).toISOString(),
+                        data: {
+                            ...payment,
+                            sessionId: payment.session_id,
+                            mpesaCode: payment.mpesa_receipt || payment.reference
+                        }
+                    });
+                }
+                return res.status(403).json({
+                    success: false,
+                    expired: true,
+                    alreadyUsed: true,
+                    message: `The ${RE_VIEW_WINDOW_DAYS}-day re-view window for this M-Pesa code has expired. Please make a new payment to generate a fresh report.`
+                });
+            }
+
             return res.status(400).json({
                 success: false,
+                alreadyUsed: true,
+                usedAt: payment.metadata.claimed_at || null,
+                message: storedHash
+                    ? 'This M-Pesa code is locked to a different set of KCSE grades. Each student report requires its own payment.'
+                    : 'This M-Pesa code has already been used to unlock results. Each calculation requires its own payment.'
+            });
+        }
+
+        // ATOMIC conditional claim (prevents race condition when two users submit the same code simultaneously)
+        const claimRes = await atomicClaimPayment(
+            payment,
+            'manual_code',
+            sessionId || payment.session_id,
+            reqGradesHash
+        );
+
+        if (claimRes.error) {
+            console.error('Supabase claim update failed:', claimRes.error.message);
+            return res.status(500).json({
+                success: false,
+                message: 'Could not finalize payment claim. Please try again shortly.'
+            });
+        }
+
+        if (!claimRes.claimed) {
+            return res.status(400).json({
+                success: false,
+                alreadyUsed: true,
                 message: 'This M-Pesa code has already been used to unlock results. Each calculation requires its own payment.'
             });
         }
 
-        // Mark as claimed in Supabase so it cannot be used again
-        const updatedMetadata = {
-            ...(payment.metadata || {}),
-            claimed: true,
-            claimed_at: new Date().toISOString()
-        };
-
-        await supabase
-            .from('payments')
-            .update({ metadata: updatedMetadata, updated_at: new Date().toISOString() })
-            .eq('id', payment.id);
-
-        return res.json({ success: true, data: payment });
+        const claimedPayment = claimRes.payment;
+        return res.json({
+            success: true,
+            hasAccess: true,
+            reView: false,
+            expiresAt: claimedPayment.metadata?.re_view_expires_at || null,
+            data: {
+                ...claimedPayment,
+                sessionId: claimedPayment.session_id,
+                mpesaCode: claimedPayment.mpesa_receipt || claimedPayment.reference
+            }
+        });
     } catch (e) {
         return res.status(500).json({ success: false, message: e.message });
     }
